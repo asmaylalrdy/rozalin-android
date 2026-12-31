@@ -17,6 +17,7 @@ import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.Voice;
 import android.telephony.SmsManager;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
@@ -34,6 +35,7 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -47,6 +49,7 @@ public class MainActivity extends Activity {
     private SpeechRecognizer recognizer;
     private TextToSpeech tts;
     private boolean ttsReady = false;
+    private volatile boolean customVoice = false;
     private boolean pendingListen = false;
     private boolean triedFallbackLang = false;
     private String recLang = "ar-SD";
@@ -184,6 +187,32 @@ public class MainActivity extends Activity {
             return number;
         }
         return number;
+    }
+
+    private List<Voice> arabicVoices() {
+        List<Voice> out = new ArrayList<>();
+        try {
+            if (tts == null || tts.getVoices() == null) return out;
+            List<String> names = new ArrayList<>();
+            for (Voice v : tts.getVoices()) {
+                String lang = v.getLocale().getLanguage();
+                if (!lang.startsWith("ar")) continue;
+                if (v.getFeatures() != null && v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) continue;
+                names.add(v.getName());
+            }
+            Collections.sort(names);
+            for (String n : names) {
+                for (Voice v : tts.getVoices()) {
+                    if (v.getName().equals(n)) {
+                        out.add(v);
+                        break;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            return out;
+        }
+        return out;
     }
 
     /* ---------------- الإدخال الصوتي ---------------- */
@@ -469,11 +498,46 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String listVoices() {
+            try {
+                JSONArray out = new JSONArray();
+                for (Voice v : arabicVoices()) {
+                    JSONObject o = new JSONObject();
+                    o.put("name", v.getName());
+                    o.put("country", v.getLocale().getCountry());
+                    o.put("network", v.isNetworkConnectionRequired());
+                    out.put(o);
+                }
+                return out.toString();
+            } catch (Exception e) {
+                return "[]";
+            }
+        }
+
+        @JavascriptInterface
+        public void setVoice(final String name) {
+            runOnUiThread(() -> {
+                if (!ttsReady) return;
+                if (name != null && !name.isEmpty()) {
+                    for (Voice v : arabicVoices()) {
+                        if (v.getName().equals(name)) {
+                            tts.setVoice(v);
+                            customVoice = true;
+                            return;
+                        }
+                    }
+                }
+                tts.setLanguage(new Locale("ar"));
+                customVoice = false;
+            });
+        }
+
+        @JavascriptInterface
         public void speak(final String text, final float pitch) {
             runOnUiThread(() -> {
                 if (!ttsReady || text == null) return;
                 String t = text.length() > 3500 ? text.substring(0, 3500) : text;
-                tts.setPitch(pitch);
+                tts.setPitch(customVoice ? 1.0f : pitch);
                 tts.setSpeechRate(0.95f);
                 tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "rz" + System.nanoTime());
             });
