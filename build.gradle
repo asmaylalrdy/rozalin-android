@@ -1,36 +1,3 @@
 plugins {
-    id 'com.android.application'
-}
-
-android {
-    namespace 'com.ismail.rozalin'
-    compileSdk 34
-
-    defaultConfig {
-        applicationId "com.ismail.rozalin"
-        minSdk 26
-        targetSdk 34
-        versionCode((System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInteger() + 1)
-        versionName "2.0"
-    }
-
-    signingConfigs {
-        fixed {
-            storeFile file('rozalin.keystore')
-            storePassword 'rozalin123'
-            keyAlias 'rozalin'
-            keyPassword 'rozalin123'
-        }
-    }
-
-    buildTypes {
-        debug {
-            signingConfig signingConfigs.fixed
-        }
-    }
-
-    compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
-    }
+    id 'com.android.application' version '8.5.2' apply false
 }
