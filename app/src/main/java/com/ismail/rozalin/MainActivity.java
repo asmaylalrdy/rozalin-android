@@ -3,22 +3,27 @@ package com.ismail.rozalin;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
 import android.database.Cursor;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.provider.AlarmClock;
 import android.provider.ContactsContract;
-import android.provider.Telephony;
+import android.provider.MediaStore;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.Voice;
-import android.telephony.SmsManager;
+import android.util.Base64;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
@@ -33,9 +38,13 @@ import android.widget.EditText;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Calendar;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -163,10 +172,6 @@ public class MainActivity extends Activity {
         return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void ask(final String... permissions) {
-        runOnUiThread(() -> requestPermissions(permissions, 2));
-    }
-
     private static String norm(String s) {
         if (s == null) return "";
         return s.toLowerCase(Locale.ROOT)
@@ -176,43 +181,81 @@ public class MainActivity extends Activity {
                 .trim();
     }
 
-    private String lookupName(String number) {
-        if (number == null) return "";
-        if (!has(Manifest.permission.READ_CONTACTS) || number.isEmpty()) return number;
-        Uri uri = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number));
-        try (Cursor c = getContentResolver().query(uri,
-                new String[]{ContactsContract.PhoneLookup.DISPLAY_NAME}, null, null, null)) {
-            if (c != null && c.moveToFirst()) return c.getString(0);
-        } catch (Exception e) {
-            return number;
-        }
-        return number;
-    }
-
     private List<Voice> arabicVoices() {
         List<Voice> out = new ArrayList<>();
         try {
             if (tts == null || tts.getVoices() == null) return out;
-            List<String> names = new ArrayList<>();
             for (Voice v : tts.getVoices()) {
-                String lang = v.getLocale().getLanguage();
-                if (!lang.startsWith("ar")) continue;
+                if (!v.getLocale().getLanguage().startsWith("ar")) continue;
                 if (v.getFeatures() != null && v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)) continue;
-                names.add(v.getName());
+                out.add(v);
             }
-            Collections.sort(names);
-            for (String n : names) {
-                for (Voice v : tts.getVoices()) {
-                    if (v.getName().equals(n)) {
-                        out.add(v);
-                        break;
-                    }
-                }
-            }
+            out.sort((a, b) -> a.getName().compareTo(b.getName()));
         } catch (Exception e) {
             return out;
         }
         return out;
+    }
+
+    /* ---------------- تحويل الصوت إلى ملف m4a ---------------- */
+    private void encodeM4a(byte[] pcm, int rate, File out) throws Exception {
+        MediaFormat format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 1);
+        format.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+        format.setInteger(MediaFormat.KEY_BIT_RATE, 64000);
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384);
+
+        MediaCodec codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+        codec.start();
+        MediaMuxer muxer = new MediaMuxer(out.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+
+        int pos = 0;
+        int track = -1;
+        boolean inputDone = false;
+        long deadline = System.currentTimeMillis() + 20000;
+        try {
+            while (System.currentTimeMillis() < deadline) {
+                if (!inputDone) {
+                    int in = codec.dequeueInputBuffer(10000);
+                    if (in >= 0) {
+                        ByteBuffer buffer = codec.getInputBuffer(in);
+                        buffer.clear();
+                        int n = Math.min(buffer.remaining(), pcm.length - pos);
+                        n -= n % 2;
+                        long time = (pos / 2) * 1000000L / rate;
+                        if (n > 0) {
+                            buffer.put(pcm, pos, n);
+                            pos += n;
+                            codec.queueInputBuffer(in, 0, n, time, 0);
+                        } else {
+                            codec.queueInputBuffer(in, 0, 0, time, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        }
+                    }
+                }
+                int index = codec.dequeueOutputBuffer(info, 10000);
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    track = muxer.addTrack(codec.getOutputFormat());
+                    muxer.start();
+                } else if (index >= 0) {
+                    ByteBuffer buffer = codec.getOutputBuffer(index);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) info.size = 0;
+                    if (info.size > 0 && track >= 0) {
+                        buffer.position(info.offset);
+                        buffer.limit(info.offset + info.size);
+                        muxer.writeSampleData(track, buffer, info);
+                    }
+                    codec.releaseOutputBuffer(index, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
+                }
+            }
+        } finally {
+            codec.stop();
+            codec.release();
+            if (track >= 0) muxer.stop();
+            muxer.release();
+        }
     }
 
     /* ---------------- الإدخال الصوتي ---------------- */
@@ -274,8 +317,8 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        boolean ok = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
         if (requestCode == 1) {
-            boolean ok = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             if (ok && pendingListen) {
                 pendingListen = false;
                 beginListening();
@@ -283,6 +326,9 @@ public class MainActivity extends Activity {
                 pendingListen = false;
                 js("window.onNativeSpeechError && window.onNativeSpeechError('no_permission')");
             }
+        } else if (requestCode == 2) {
+            js(ok ? "window.onContactsReady && window.onContactsReady()"
+                  : "window.onContactsDenied && window.onContactsDenied()");
         }
     }
 
@@ -340,43 +386,23 @@ public class MainActivity extends Activity {
             }
         }
 
+        /* يفتح شاشة الاتصال فقط، والتأكيد للمستخدم */
         @JavascriptInterface
-        public boolean openByLabel(String name) {
+        public boolean dial(String number) {
             try {
-                String want = norm(name);
-                if (want.length() < 2) return false;
-                Intent main = new Intent(Intent.ACTION_MAIN);
-                main.addCategory(Intent.CATEGORY_LAUNCHER);
-                List<ResolveInfo> apps = getPackageManager().queryIntentActivities(main, 0);
-                String exact = null;
-                String partial = null;
-                for (ResolveInfo info : apps) {
-                    String label = norm(String.valueOf(info.loadLabel(getPackageManager())));
-                    if (label.equals(want)) {
-                        exact = info.activityInfo.packageName;
-                        break;
-                    }
-                    if (partial == null && want.length() >= 3 && label.contains(want)) {
-                        partial = info.activityInfo.packageName;
-                    }
-                }
-                String pkg = exact != null ? exact : partial;
-                return pkg != null && openPackage(pkg);
+                Intent i = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(number)));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                return true;
             } catch (Exception e) {
                 return false;
             }
         }
 
         @JavascriptInterface
-        public void requestPhonePermissions() {
-            ask(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE,
-                    Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS);
-        }
-
-        @JavascriptInterface
         public String findContacts(String query) {
             if (!has(Manifest.permission.READ_CONTACTS)) {
-                ask(Manifest.permission.READ_CONTACTS);
+                runOnUiThread(() -> requestPermissions(new String[]{Manifest.permission.READ_CONTACTS}, 2));
                 return "{\"error\":\"permission\"}";
             }
             try {
@@ -405,75 +431,69 @@ public class MainActivity extends Activity {
                         else if (partial.length() < 8) partial.put(o);
                     }
                 }
-                JSONObject out = new JSONObject();
-                out.put("items", exact.length() > 0 ? exact : partial);
-                return out.toString();
+                JSONObject result = new JSONObject();
+                result.put("items", exact.length() > 0 ? exact : partial);
+                return result.toString();
             } catch (Exception e) {
                 return "{\"error\":\"failed\"}";
             }
         }
 
+        /* يجهز رسالة صوتية ويفتح واتساب */
         @JavascriptInterface
-        public String call(String number) {
-            if (!has(Manifest.permission.CALL_PHONE)) {
-                ask(Manifest.permission.CALL_PHONE);
-                return "permission";
-            }
+        public String shareVoice(String base64, int rate) {
+            if (Build.VERSION.SDK_INT < 29) return "old";
             try {
-                Intent i = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(number)));
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(i);
-                return "ok";
-            } catch (Exception e) {
-                return "error";
-            }
-        }
+                byte[] pcm = Base64.decode(base64, Base64.DEFAULT);
+                File file = new File(getCacheDir(), "voice.m4a");
+                if (file.exists()) file.delete();
+                encodeM4a(pcm, rate, file);
 
-        @JavascriptInterface
-        public String sendSms(String number, String text) {
-            if (!has(Manifest.permission.SEND_SMS)) {
-                ask(Manifest.permission.SEND_SMS);
-                return "permission";
-            }
-            try {
-                SmsManager sm = Build.VERSION.SDK_INT >= 31
-                        ? getSystemService(SmsManager.class)
-                        : SmsManager.getDefault();
-                sm.sendMultipartTextMessage(number, null, sm.divideMessage(text), null, null);
-                return "ok";
-            } catch (Exception e) {
-                return "error";
-            }
-        }
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Audio.Media.DISPLAY_NAME, "rozalin-" + System.currentTimeMillis() + ".m4a");
+                values.put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4");
+                values.put(MediaStore.Audio.Media.RELATIVE_PATH, Environment.DIRECTORY_MUSIC + "/Rozalin");
+                values.put(MediaStore.Audio.Media.IS_PENDING, 1);
+                Uri uri = getContentResolver().insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) return "error";
 
-        @JavascriptInterface
-        public String readSms(int limit, boolean askPermission) {
-            if (!has(Manifest.permission.READ_SMS)) {
-                if (askPermission) ask(Manifest.permission.READ_SMS);
-                return "{\"error\":\"permission\"}";
-            }
-            try {
-                JSONArray items = new JSONArray();
-                try (Cursor c = getContentResolver().query(
-                        Telephony.Sms.Inbox.CONTENT_URI,
-                        new String[]{"address", "body", "date"},
-                        null, null, "date DESC")) {
-                    while (c != null && items.length() < limit && c.moveToNext()) {
-                        String from = c.getString(0);
-                        JSONObject o = new JSONObject();
-                        o.put("from", from == null ? "" : from);
-                        o.put("name", lookupName(from));
-                        o.put("body", c.getString(1));
-                        o.put("date", c.getLong(2));
-                        items.put(o);
+                try (InputStream in = new FileInputStream(file);
+                     OutputStream os = getContentResolver().openOutputStream(uri)) {
+                    byte[] buffer = new byte[8192];
+                    int n;
+                    while ((n = in.read(buffer)) > 0) os.write(buffer, 0, n);
+                }
+                values.clear();
+                values.put(MediaStore.Audio.Media.IS_PENDING, 0);
+                getContentResolver().update(uri, values, null, null);
+
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("audio/mp4");
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                try {
+                    send.setPackage("com.whatsapp");
+                    startActivity(send);
+                } catch (Exception first) {
+                    try {
+                        send.setPackage("com.whatsapp.w4b");
+                        startActivity(send);
+                    } catch (Exception second) {
+                        send.setPackage(null);
+                        Intent chooser = Intent.createChooser(send, "إرسال الرسالة الصوتية");
+                        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(chooser);
                     }
                 }
-                JSONObject out = new JSONObject();
-                out.put("items", items);
-                return out.toString();
+                return "ok";
             } catch (Exception e) {
-                return "{\"error\":\"failed\"}";
+                return "error";
             }
+        }
+
+        @JavascriptInterface
+        public void closeApp() {
+            runOnUiThread(() -> finishAndRemoveTask());
         }
 
         @JavascriptInterface
@@ -500,15 +520,15 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String listVoices() {
             try {
-                JSONArray out = new JSONArray();
+                JSONArray result = new JSONArray();
                 for (Voice v : arabicVoices()) {
                     JSONObject o = new JSONObject();
                     o.put("name", v.getName());
                     o.put("country", v.getLocale().getCountry());
                     o.put("network", v.isNetworkConnectionRequired());
-                    out.put(o);
+                    result.put(o);
                 }
-                return out.toString();
+                return result.toString();
             } catch (Exception e) {
                 return "[]";
             }
